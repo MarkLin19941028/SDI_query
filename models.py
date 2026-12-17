@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 
-from data_engine import DEFAULT_PREVIEW_COLUMNS
+from data_engine import DEFAULT_PREVIEW_COLUMNS, build_preview_rows_from_cache
 
 
 def _sanitize_col_list(raw: object, fallback: list[str]) -> list[str]:
@@ -31,6 +31,7 @@ class TaggingState:
     tag_cols: list[str] = field(default_factory=lambda: ["Stage", "Condition"])
     rows_data: list[dict[str, str]] = field(default_factory=list)
     selected_files: set[str] = field(default_factory=set)
+    first_row_cache: dict[str, dict[str, str]] = field(default_factory=dict)
     mode: str = "file_preview"
 
     def get_display_columns(self) -> list[str]:
@@ -63,6 +64,36 @@ class TaggingState:
     def get_selected_data_files(self) -> list[Path]:
         """Return data_files that are currently checked for merging."""
         return [f for f in self.data_files if f.name in self.selected_files]
+
+    def set_first_row_cache(self, cache: dict[str, dict[str, str]]) -> None:
+        """Store cached row-2 values keyed by filename for instant preview switching."""
+        self.first_row_cache = dict(cache)
+
+    def rebuild_preview_rows_from_cache(self) -> bool:
+        """Rebuild preview rows from in-memory cache without disk I/O. Returns True if rebuilt."""
+        if not self.data_files or not self.first_row_cache:
+            return False
+        preview_rows = build_preview_rows_from_cache(
+            self.data_files, self.preview_cols, self.first_row_cache
+        )
+        self.set_file_preview_rows(preview_rows)
+        return True
+
+    def batch_set_tag(self, source_names: list[str], tag_col: str, value: str) -> int:
+        """Set a tag column value across multiple rows identified by Source.Name."""
+        if tag_col not in self.tag_cols:
+            return 0
+        target_set = {s.strip() for s in source_names if s and s.strip()}
+        if not target_set:
+            return 0
+        clean_val = value.strip()
+        updated = 0
+        for row in self.rows_data:
+            src = str(row.get("Source.Name", "")).strip()
+            if src in target_set:
+                row[tag_col] = clean_val
+                updated += 1
+        return updated
 
     def set_file_preview_rows(self, preview_rows: list[dict[str, str]]) -> None:
         """Set file preview rows while preserving previously entered tag values by Source.Name."""

@@ -1,4 +1,6 @@
+from collections.abc import Callable
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 from models import TaggingState
 
@@ -15,18 +17,32 @@ def _sort_key(val: str):
 
 
 class EditableTagTable(ttk.Frame):
-    """Sortable, checkable, and tag-editable table widget with keyboard and clipboard support."""
+    """Sortable, filterable, checkable, and tag-editable table widget."""
 
-    def __init__(self, parent: tk.Widget, state: TaggingState):
+    def __init__(
+        self,
+        parent: tk.Widget,
+        state: TaggingState,
+        on_selection_changed: Callable[[], None] | None = None,
+        on_status_message: Callable[[str], None] | None = None,
+    ):
         super().__init__(parent)
         self.state = state
+        self.on_selection_changed = on_selection_changed
+        self.on_status_message = on_status_message
+
         self.active_editor: tk.Entry | None = None
         self.active_cell: tuple[int, str] | None = None
         self._ignore_next_focus_out = False
         self.sort_col: str | None = None
         self.sort_direction: str | None = None  # None | "desc" | "asc"
         self._original_order: list[dict[str, str]] = []
+        self._filter_query: str = ""
+        self._visible_indices: list[int] = []
+        self._theme_mode: str = "light"
+
         self._build_widgets()
+        self.apply_theme("light")
 
     def _build_widgets(self):
         self.tree = ttk.Treeview(self, show="tree headings", selectmode="extended")
@@ -41,7 +57,7 @@ class EditableTagTable(ttk.Frame):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        self.tree.column("#0", width=82, minwidth=72, stretch=False, anchor=tk.CENTER)
+        self.tree.column("#0", width=78, minwidth=68, stretch=False, anchor=tk.CENTER)
         self.tree.heading("#0", text="☑ All", command=self.toggle_select_all)
 
         self.tree.bind("<Double-1>", self._on_double_click)
@@ -50,39 +66,90 @@ class EditableTagTable(ttk.Frame):
         self.tree.bind("<space>", self._on_tree_space)
         self.tree.bind("<Control-c>", self._on_tree_copy)
         self.tree.bind("<Control-C>", self._on_tree_copy)
+        self.tree.bind("<Control-v>", self._on_tree_paste)
+        self.tree.bind("<Control-V>", self._on_tree_paste)
+        self.tree.bind("<Control-d>", self._on_tree_fill_down)
+        self.tree.bind("<Control-D>", self._on_tree_fill_down)
 
-    def _all_rows_selected(self) -> bool:
-        if not self.state.rows_data:
+    def apply_theme(self, mode: str) -> None:
+        """Apply light or dark palette to Treeview zebra and dimmed-unchecked row tags."""
+        self._theme_mode = mode
+        if mode == "dark":
+            self.tree.tag_configure("even", background="#1F1F1F", foreground="#E8E8E8")
+            self.tree.tag_configure("odd", background="#262626", foreground="#E8E8E8")
+            self.tree.tag_configure("unchecked_even", background="#1F1F1F", foreground="#6E7681")
+            self.tree.tag_configure("unchecked_odd", background="#262626", foreground="#6E7681")
+        else:
+            self.tree.tag_configure("even", background="#FFFFFF", foreground="#1B1F23")
+            self.tree.tag_configure("odd", background="#F4F6F9", foreground="#1B1F23")
+            self.tree.tag_configure("unchecked_even", background="#FFFFFF", foreground="#8C959F")
+            self.tree.tag_configure("unchecked_odd", background="#F4F6F9", foreground="#8C959F")
+
+    def _row_tag(self, vis_pos: int, row: dict[str, str]) -> tuple[str]:
+        parity = "odd" if vis_pos % 2 == 1 else "even"
+        if self.state.is_row_selected(row):
+            return (parity,)
+        return (f"unchecked_{parity}",)
+
+    def _notify_selection_changed(self) -> None:
+        if self.on_selection_changed:
+            self.on_selection_changed()
+
+    def _notify_status(self, msg: str) -> None:
+        if self.on_status_message:
+            self.on_status_message(msg)
+
+    def set_filter(self, query: str) -> None:
+        """Filter visible table rows by substring across Source.Name, preview, and tag columns."""
+        self._filter_query = query.strip().lower()
+        self.refresh(keep_sort_baseline=True)
+        self._notify_selection_changed()
+
+    def get_visible_count(self) -> int:
+        return len(self._visible_indices)
+
+    def get_total_count(self) -> int:
+        return len(self.state.rows_data)
+
+    def get_selected_count(self) -> int:
+        return len(self.state.get_selected_data_files())
+
+    def _all_visible_selected(self) -> bool:
+        if not self._visible_indices:
             return False
         valid_names = [
-            str(r.get("Source.Name", "")).strip()
-            for r in self.state.rows_data
-            if str(r.get("Source.Name", "")).strip()
+            str(self.state.rows_data[idx].get("Source.Name", "")).strip()
+            for idx in self._visible_indices
+            if str(self.state.rows_data[idx].get("Source.Name", "")).strip()
         ]
         if not valid_names:
             return False
         return all(name in self.state.selected_files for name in valid_names)
 
     def _update_select_all_header(self) -> None:
-        if self._all_rows_selected():
-            self.tree.heading("#0", text="☑ All", command=self.toggle_select_all)
-        else:
-            self.tree.heading("#0", text="☐ All", command=self.toggle_select_all)
+        glyph = "☑ All" if self._all_visible_selected() else "☐ All"
+        self.tree.heading("#0", text=glyph, command=self.toggle_select_all)
 
     def toggle_select_all(self) -> None:
-        """Toggle select-all / deselect-all across all file rows."""
+        """Toggle select-all / deselect-all across currently visible (filtered) rows."""
         self.commit_editor()
-        if not self.state.rows_data:
+        if not self._visible_indices:
             return
 
-        select_all = not self._all_rows_selected()
-        for idx, row in enumerate(self.state.rows_data):
+        select_all = not self._all_visible_selected()
+        for vis_pos, row_idx in enumerate(self._visible_indices):
+            row = self.state.rows_data[row_idx]
             self.state.set_row_selected(row, select_all)
-            iid = str(idx)
+            iid = str(row_idx)
             if self.tree.exists(iid):
-                self.tree.item(iid, text="☑" if select_all else "☐")
+                self.tree.item(
+                    iid,
+                    text="☑" if select_all else "☐",
+                    tags=self._row_tag(vis_pos, row),
+                )
 
         self._update_select_all_header()
+        self._notify_selection_changed()
 
     def _toggle_row_checkbox(self, row_idx: int) -> None:
         if not (0 <= row_idx < len(self.state.rows_data)):
@@ -92,8 +159,14 @@ class EditableTagTable(ttk.Frame):
         self.state.set_row_selected(row, new_state)
         iid = str(row_idx)
         if self.tree.exists(iid):
-            self.tree.item(iid, text="☑" if new_state else "☐")
+            vis_pos = self._visible_indices.index(row_idx) if row_idx in self._visible_indices else 0
+            self.tree.item(
+                iid,
+                text="☑" if new_state else "☐",
+                tags=self._row_tag(vis_pos, row),
+            )
         self._update_select_all_header()
+        self._notify_selection_changed()
 
     def _on_tree_space(self, _event: tk.Event) -> str:
         if self.active_editor is not None:
@@ -101,14 +174,31 @@ class EditableTagTable(ttk.Frame):
         selected = self.tree.selection()
         if not selected:
             return ""
-        target_state = not self.state.is_row_selected(self.state.rows_data[int(selected[0])])
+        try:
+            first_idx = int(selected[0])
+        except ValueError:
+            return ""
+        if not (0 <= first_idx < len(self.state.rows_data)):
+            return ""
+
+        target_state = not self.state.is_row_selected(self.state.rows_data[first_idx])
         for iid in selected:
-            idx = int(iid)
+            try:
+                idx = int(iid)
+            except ValueError:
+                continue
             if 0 <= idx < len(self.state.rows_data):
-                self.state.set_row_selected(self.state.rows_data[idx], target_state)
+                row = self.state.rows_data[idx]
+                self.state.set_row_selected(row, target_state)
                 if self.tree.exists(iid):
-                    self.tree.item(iid, text="☑" if target_state else "☐")
+                    vis_pos = self._visible_indices.index(idx) if idx in self._visible_indices else 0
+                    self.tree.item(
+                        iid,
+                        text="☑" if target_state else "☐",
+                        tags=self._row_tag(vis_pos, row),
+                    )
         self._update_select_all_header()
+        self._notify_selection_changed()
         return "break"
 
     def reset_sort_baseline(self) -> None:
@@ -140,9 +230,9 @@ class EditableTagTable(ttk.Frame):
         self.refresh(keep_sort_baseline=True)
 
         if self.sort_col is None or self.sort_direction is None:
-            return f"Sort cleared (None) for [{col_name}]"
+            return f"Sort cleared for [{col_name}]"
         direction_label = "Descending" if self.sort_direction == "desc" else "Ascending"
-        return f"Sorting [{col_name}]: {direction_label}"
+        return f"Sorted [{col_name}]: {direction_label}"
 
     def _apply_current_sort(self) -> None:
         if self.sort_col is None or self.sort_direction is None:
@@ -173,8 +263,27 @@ class EditableTagTable(ttk.Frame):
 
         return f"{prefix}{col_name}{arrow}"
 
+    def _estimate_column_width(
+        self, col_name: str, header_text: str, visible_rows: list[dict[str, str]], is_source: bool
+    ) -> int:
+        try:
+            measure_font = tkfont.Font(family="Segoe UI", size=10)
+            hdr_px = measure_font.measure(header_text) + 28
+            sample = visible_rows[:50]
+            max_cell_px = max(
+                (measure_font.measure(str(r.get(col_name, ""))) + 24 for r in sample),
+                default=0,
+            )
+            px = max(hdr_px, max_cell_px)
+        except Exception:
+            px = 220 if is_source else 150
+
+        if is_source:
+            return max(170, min(340, px))
+        return max(110, min(240, px))
+
     def refresh(self, keep_sort_baseline: bool = False) -> None:
-        """Render columns and rows from TaggingState."""
+        """Render columns and filtered rows from TaggingState."""
         self.commit_editor()
         self.tree.delete(*self.tree.get_children())
 
@@ -183,21 +292,43 @@ class EditableTagTable(ttk.Frame):
 
         display_cols = self.state.get_display_columns()
         if not display_cols:
+            self._visible_indices = []
             self._update_select_all_header()
             return
 
         self.tree["columns"] = display_cols
 
+        if self._filter_query:
+            q = self._filter_query
+            self._visible_indices = [
+                idx
+                for idx, row in enumerate(self.state.rows_data)
+                if any(q in str(row.get(c, "")).lower() for c in display_cols)
+            ]
+        else:
+            self._visible_indices = list(range(len(self.state.rows_data)))
+
+        visible_rows = [self.state.rows_data[i] for i in self._visible_indices]
+
         for idx, col in enumerate(display_cols):
             header_text = self._format_header_text(col, is_first_col=(idx == 0))
             self.tree.heading(col, text=header_text, command=lambda c=col: self.cycle_sort_column(c))
-            width = 220 if col == "Source.Name" or idx == 0 else 150
-            self.tree.column(col, width=width, minwidth=95, anchor=tk.W)
+            is_source = col == "Source.Name" or idx == 0
+            width = self._estimate_column_width(col, header_text, visible_rows, is_source)
+            self.tree.column(col, width=width, minwidth=90, anchor=tk.W)
 
-        for idx, row in enumerate(self.state.rows_data):
+        for vis_pos, row_idx in enumerate(self._visible_indices):
+            row = self.state.rows_data[row_idx]
             values = [row.get(c, "") for c in display_cols]
             check_glyph = "☑" if self.state.is_row_selected(row) else "☐"
-            self.tree.insert("", tk.END, iid=str(idx), text=check_glyph, values=values)
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=str(row_idx),
+                text=check_glyph,
+                values=values,
+                tags=self._row_tag(vis_pos, row),
+            )
 
         self._update_select_all_header()
 
@@ -248,7 +379,7 @@ class EditableTagTable(ttk.Frame):
         return ""
 
     def _on_tree_return(self, _event: tk.Event) -> str:
-        """Pressing Enter on a selected row opens the first editable tag cell."""
+        """Pressing Enter on a selected row opens the active or first editable tag cell."""
         selected = self.tree.selection()
         if not selected or not self.state.tag_cols:
             return ""
@@ -265,10 +396,11 @@ class EditableTagTable(ttk.Frame):
         return "break"
 
     def _on_tree_copy(self, _event: tk.Event) -> str:
-        """Copy currently focused tag cell or selected rows when not actively editing an entry."""
+        """Copy currently focused tag cell or selected rows when not actively editing."""
         if self.active_editor is not None:
             return ""
-        if self.active_cell is not None:
+        selected = self.tree.selection()
+        if len(selected) <= 1 and self.active_cell is not None:
             r_idx, c_name = self.active_cell
             if 0 <= r_idx < len(self.state.rows_data):
                 val = self.state.rows_data[r_idx].get(c_name, "")
@@ -276,12 +408,14 @@ class EditableTagTable(ttk.Frame):
                 self.clipboard_append(val)
                 return "break"
 
-        selected = self.tree.selection()
         if selected:
             display_cols = self.state.get_display_columns()
             lines = []
             for iid in selected:
-                idx = int(iid)
+                try:
+                    idx = int(iid)
+                except ValueError:
+                    continue
                 if 0 <= idx < len(self.state.rows_data):
                     row = self.state.rows_data[idx]
                     lines.append("\t".join(row.get(c, "") for c in display_cols))
@@ -290,6 +424,144 @@ class EditableTagTable(ttk.Frame):
                 self.clipboard_append("\n".join(lines))
                 return "break"
         return ""
+
+    def _paste_grid_at(self, start_row_idx: int, start_col: str, clip_text: str) -> int:
+        """Paste tab/newline-separated grid into editable tag cells across visible rows."""
+        if start_col not in self.state.tag_cols or start_row_idx not in self._visible_indices:
+            return 0
+
+        lines = clip_text.splitlines()
+        if not lines:
+            return 0
+        grid = [line.split("\t") for line in lines]
+
+        vis_start = self._visible_indices.index(start_row_idx)
+        tag_start = self.state.tag_cols.index(start_col)
+        display_cols = self.state.get_display_columns()
+        pasted_cells = 0
+
+        for r_off, row_vals in enumerate(grid):
+            v_pos = vis_start + r_off
+            if v_pos >= len(self._visible_indices):
+                break
+            target_row_idx = self._visible_indices[v_pos]
+            row = self.state.rows_data[target_row_idx]
+            row_changed = False
+
+            for c_off, raw_val in enumerate(row_vals):
+                t_pos = tag_start + c_off
+                if t_pos >= len(self.state.tag_cols):
+                    break
+                target_col = self.state.tag_cols[t_pos]
+                row[target_col] = raw_val.strip()
+                pasted_cells += 1
+                row_changed = True
+
+            if row_changed:
+                iid = str(target_row_idx)
+                if self.tree.exists(iid):
+                    self.tree.item(iid, values=[row.get(c, "") for c in display_cols])
+
+        if pasted_cells > 0:
+            self._notify_status(f"Pasted {pasted_cells} cell(s).")
+        return pasted_cells
+
+    def _on_tree_paste(self, _event: tk.Event) -> str:
+        """Handle Ctrl+V on the table: broadcast 1x1 value across multi-selected rows, or paste grid."""
+        if self.active_editor is not None or not self.state.tag_cols or not self._visible_indices:
+            return ""
+        try:
+            clip_text = self.clipboard_get()
+        except tk.TclError:
+            return "break"
+
+        lines = clip_text.splitlines()
+        is_single_cell = len(lines) <= 1 and "\t" not in clip_text
+        selected = self.tree.selection()
+
+        if is_single_cell and len(selected) > 1:
+            target_col = (
+                self.active_cell[1]
+                if self.active_cell and self.active_cell[1] in self.state.tag_cols
+                else self.state.tag_cols[0]
+            )
+            single_val = lines[0] if lines else ""
+            self.batch_fill_selected(target_col, single_val)
+            return "break"
+
+        if self.active_cell is not None and self.active_cell[0] in self._visible_indices:
+            start_row, start_col = self.active_cell
+            if start_col not in self.state.tag_cols:
+                start_col = self.state.tag_cols[0]
+        else:
+            if not selected:
+                return ""
+            try:
+                start_row = int(selected[0])
+            except ValueError:
+                return ""
+            start_col = self.state.tag_cols[0]
+
+        self._paste_grid_at(start_row, start_col, clip_text)
+        return "break"
+
+    def batch_fill_selected(self, tag_col: str, value: str) -> int:
+        """Fill the given tag column for all currently highlighted Treeview rows."""
+        self.commit_editor()
+        if tag_col not in self.state.tag_cols:
+            return 0
+        selected = self.tree.selection()
+        if not selected:
+            return 0
+
+        source_names: list[str] = []
+        row_indices: list[int] = []
+        for iid in selected:
+            try:
+                idx = int(iid)
+            except ValueError:
+                continue
+            if 0 <= idx < len(self.state.rows_data):
+                row_indices.append(idx)
+                src = str(self.state.rows_data[idx].get("Source.Name", "")).strip()
+                if src:
+                    source_names.append(src)
+
+        updated = self.state.batch_set_tag(source_names, tag_col, value)
+        display_cols = self.state.get_display_columns()
+        for idx in row_indices:
+            iid = str(idx)
+            if self.tree.exists(iid):
+                self.tree.item(
+                    iid, values=[self.state.rows_data[idx].get(c, "") for c in display_cols]
+                )
+        if updated > 0:
+            self._notify_status(f"Applied [{tag_col}] = '{value.strip()}' to {updated} row(s).")
+        return updated
+
+    def _on_tree_fill_down(self, _event: tk.Event) -> str:
+        """Ctrl+D: fill down top selected row's tag value to all selected rows."""
+        if self.active_editor is not None or not self.state.tag_cols:
+            return ""
+        selected = self.tree.selection()
+        if len(selected) < 2:
+            return ""
+
+        target_col = (
+            self.active_cell[1]
+            if self.active_cell and self.active_cell[1] in self.state.tag_cols
+            else self.state.tag_cols[0]
+        )
+        try:
+            top_idx = int(selected[0])
+        except ValueError:
+            return ""
+        if not (0 <= top_idx < len(self.state.rows_data)):
+            return ""
+
+        val = self.state.rows_data[top_idx].get(target_col, "")
+        self.batch_fill_selected(target_col, val)
+        return "break"
 
     def _on_double_click(self, event: tk.Event) -> str:
         resolved = self._resolve_cell_from_xy(event.x, event.y)
@@ -313,8 +585,8 @@ class EditableTagTable(ttk.Frame):
         """Open inline Entry editor at (row_idx, col_name) and bind navigation + clipboard keys."""
         if not self.state.rows_data or col_name not in self.state.tag_cols:
             return
-        row_count = len(self.state.rows_data)
-        row_idx = max(0, min(row_count - 1, row_idx))
+        if row_idx not in self._visible_indices:
+            return
 
         display_cols = self.state.get_display_columns()
         if col_name not in display_cols:
@@ -378,27 +650,31 @@ class EditableTagTable(ttk.Frame):
     def _on_editor_return(self, _event: tk.Event) -> str:
         meta = getattr(self.active_editor, "_edit_meta", None)
         self.commit_editor()
-        if meta:
+        if meta and meta[0] in self._visible_indices:
             row_idx, col_name = meta
-            if row_idx + 1 < len(self.state.rows_data):
-                self._open_editor_at(row_idx + 1, col_name)
+            vis_pos = self._visible_indices.index(row_idx)
+            if vis_pos + 1 < len(self._visible_indices):
+                self._open_editor_at(self._visible_indices[vis_pos + 1], col_name)
         return "break"
 
     def _on_editor_tab_next(self, _event: tk.Event) -> str:
         meta = getattr(self.active_editor, "_edit_meta", None)
         self.commit_editor()
-        if not meta or not self.state.tag_cols or not self.state.rows_data:
+        if not meta or not self.state.tag_cols or not self._visible_indices:
             return "break"
 
         row_idx, col_name = meta
-        row_count = len(self.state.rows_data)
+        if row_idx not in self._visible_indices:
+            return "break"
+        vis_pos = self._visible_indices.index(row_idx)
         tag_count = len(self.state.tag_cols)
         t_idx = self.state.tag_cols.index(col_name) if col_name in self.state.tag_cols else 0
 
         if t_idx + 1 < tag_count:
             next_row, next_col = row_idx, self.state.tag_cols[t_idx + 1]
         else:
-            next_row = (row_idx + 1) % row_count
+            next_vis = (vis_pos + 1) % len(self._visible_indices)
+            next_row = self._visible_indices[next_vis]
             next_col = self.state.tag_cols[0]
 
         self._open_editor_at(next_row, next_col)
@@ -407,18 +683,20 @@ class EditableTagTable(ttk.Frame):
     def _on_editor_tab_prev(self, _event: tk.Event) -> str:
         meta = getattr(self.active_editor, "_edit_meta", None)
         self.commit_editor()
-        if not meta or not self.state.tag_cols or not self.state.rows_data:
+        if not meta or not self.state.tag_cols or not self._visible_indices:
             return "break"
 
         row_idx, col_name = meta
-        row_count = len(self.state.rows_data)
-        tag_count = len(self.state.tag_cols)
+        if row_idx not in self._visible_indices:
+            return "break"
+        vis_pos = self._visible_indices.index(row_idx)
         t_idx = self.state.tag_cols.index(col_name) if col_name in self.state.tag_cols else 0
 
         if t_idx - 1 >= 0:
             prev_row, prev_col = row_idx, self.state.tag_cols[t_idx - 1]
         else:
-            prev_row = (row_idx - 1) % row_count
+            prev_vis = (vis_pos - 1) % len(self._visible_indices)
+            prev_row = self._visible_indices[prev_vis]
             prev_col = self.state.tag_cols[-1]
 
         self._open_editor_at(prev_row, prev_col)
@@ -427,19 +705,21 @@ class EditableTagTable(ttk.Frame):
     def _on_editor_move_up(self, _event: tk.Event) -> str:
         meta = getattr(self.active_editor, "_edit_meta", None)
         self.commit_editor()
-        if meta and self.state.rows_data:
+        if meta and meta[0] in self._visible_indices:
             row_idx, col_name = meta
-            target_row = max(0, row_idx - 1)
-            self._open_editor_at(target_row, col_name)
+            vis_pos = self._visible_indices.index(row_idx)
+            target_vis = max(0, vis_pos - 1)
+            self._open_editor_at(self._visible_indices[target_vis], col_name)
         return "break"
 
     def _on_editor_move_down(self, _event: tk.Event) -> str:
         meta = getattr(self.active_editor, "_edit_meta", None)
         self.commit_editor()
-        if meta and self.state.rows_data:
+        if meta and meta[0] in self._visible_indices:
             row_idx, col_name = meta
-            target_row = min(len(self.state.rows_data) - 1, row_idx + 1)
-            self._open_editor_at(target_row, col_name)
+            vis_pos = self._visible_indices.index(row_idx)
+            target_vis = min(len(self._visible_indices) - 1, vis_pos + 1)
+            self._open_editor_at(self._visible_indices[target_vis], col_name)
         return "break"
 
     def _on_editor_copy(self, _event: tk.Event) -> str:
@@ -458,22 +738,28 @@ class EditableTagTable(ttk.Frame):
         if self.active_editor is None:
             return ""
         widget = self.active_editor
+        meta = getattr(widget, "_edit_meta", None)
         try:
             clip_text = self.clipboard_get()
         except tk.TclError:
             return "break"
-        clean_text = clip_text.splitlines()[0] if "\n" in clip_text or "\r" in clip_text else clip_text
+
+        if ("\n" in clip_text or "\r" in clip_text or "\t" in clip_text) and meta:
+            self._cancel_editor()
+            self._paste_grid_at(meta[0], meta[1], clip_text)
+            return "break"
+
         try:
             if widget.selection_present():
                 start = widget.index(tk.SEL_FIRST)
                 end = widget.index(tk.SEL_LAST)
                 widget.delete(start, end)
-                widget.insert(start, clean_text)
+                widget.insert(start, clip_text)
             else:
-                widget.insert(tk.INSERT, clean_text)
+                widget.insert(tk.INSERT, clip_text)
         except tk.TclError:
             widget.delete(0, tk.END)
-            widget.insert(0, clean_text)
+            widget.insert(0, clip_text)
         return "break"
 
     def _on_editor_cut(self, _event: tk.Event) -> str:

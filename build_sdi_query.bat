@@ -35,6 +35,8 @@ if exist "dist\SDI_Query" (
 echo.
 echo [INFO] Building SDI_Query (--onedir)...
 pyinstaller --noconfirm --onedir --windowed --name "SDI_Query" ^
+  --collect-data sv_ttk ^
+  --hidden-import fastexcel ^
   --exclude-module unittest ^
   --exclude-module doctest ^
   --exclude-module pdb ^
