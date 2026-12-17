@@ -15,7 +15,6 @@ from ui_table import EditableTagTable
 
 TAG_PLACEHOLDER = "New tag name"
 FILTER_PLACEHOLDER = "Filter files..."
-BATCH_PLACEHOLDER = "Value"
 
 
 class SDIQueryApp:
@@ -32,7 +31,6 @@ class SDIQueryApp:
 
         self._tag_placeholder_active = False
         self._filter_placeholder_active = False
-        self._batch_placeholder_active = False
 
         self._build_ui()
         self._apply_theme("light")
@@ -219,42 +217,6 @@ class SDIQueryApp:
             side=tk.LEFT
         )
 
-        # Right side: Batch Fill
-        self.btn_batch_apply = ttk.Button(
-            toolbar2, text="Apply", command=self._on_batch_fill_clicked
-        )
-        self.btn_batch_apply.pack(side=tk.RIGHT)
-
-        self.batch_val_entry = ttk.Entry(toolbar2, width=18)
-        self.batch_val_entry.pack(side=tk.RIGHT, padx=(4, 6))
-        self._set_entry_placeholder(
-            self.batch_val_entry, BATCH_PLACEHOLDER, "_batch_placeholder_active"
-        )
-        self.batch_val_entry.bind(
-            "<FocusIn>",
-            lambda _: self._on_entry_focus_in(self.batch_val_entry, "_batch_placeholder_active"),
-        )
-        self.batch_val_entry.bind(
-            "<FocusOut>",
-            lambda _: self._on_entry_focus_out(
-                self.batch_val_entry, BATCH_PLACEHOLDER, "_batch_placeholder_active"
-            ),
-        )
-        self.batch_val_entry.bind("<Return>", lambda _: self._on_batch_fill_clicked())
-
-        self.batch_tag_var = tk.StringVar(
-            value=self.state.tag_cols[0] if self.state.tag_cols else ""
-        )
-        self.batch_tag_combo = ttk.Combobox(
-            toolbar2,
-            textvariable=self.batch_tag_var,
-            values=self.state.tag_cols,
-            state="readonly",
-            width=14,
-        )
-        self.batch_tag_combo.pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Label(toolbar2, text="Fill:", style="Muted.TLabel").pack(side=tk.RIGHT, padx=(0, 4))
-
         self.tag_table = EditableTagTable(
             step2_frame,
             self.state,
@@ -416,19 +378,13 @@ class SDIQueryApp:
             self.remove_preview_var.set("")
 
         self.remove_tag_combo["values"] = self.state.tag_cols
-        self.batch_tag_combo["values"] = self.state.tag_cols
         if self.state.tag_cols:
             self.remove_tag_combo.config(state="readonly")
-            self.batch_tag_combo.config(state="readonly")
             if self.remove_tag_var.get() not in self.state.tag_cols:
                 self.remove_tag_var.set(self.state.tag_cols[-1])
-            if self.batch_tag_var.get() not in self.state.tag_cols:
-                self.batch_tag_var.set(self.state.tag_cols[0])
         else:
             self.remove_tag_combo.config(state=tk.DISABLED)
-            self.batch_tag_combo.config(state=tk.DISABLED)
             self.remove_tag_var.set("")
-            self.batch_tag_var.set("")
 
     def _sync_ui_after_state_change(self, reset_sort: bool = True):
         self.state.ensure_row_schema()
@@ -564,15 +520,6 @@ class SDIQueryApp:
         self.state.remove_tag_column(target)
         self._sync_ui_after_state_change(reset_sort=False)
         self._set_status(f"Removed tag column [{target}].")
-
-    def _on_batch_fill_clicked(self):
-        target_col = self.batch_tag_var.get().strip()
-        if not target_col or target_col not in self.state.tag_cols:
-            return
-        val = self._get_entry_value(self.batch_val_entry, "_batch_placeholder_active")
-        updated = self.tag_table.batch_fill_selected(target_col, val)
-        if updated == 0:
-            self._set_status("Select one or more rows in the table first.")
 
     def _on_export_template(self):
         self.tag_table.commit_editor()
