@@ -15,11 +15,10 @@ except ImportError:
 
 SUPPORTED_EXTENSIONS = {".xlsx"}
 DEFAULT_PREVIEW_COLUMNS = ["DateTime", "WaferId"]
-
+TARGET_SHEET_NAME = "PDM Data"
 
 class OperationCancelledError(Exception):
     """Raised when a background scan or merge operation is cancelled by the user."""
-
 
 def _normalize_scalar(val: object) -> str:
     """Normalize a Python/openpyxl cell value to a JMP-friendly string."""
@@ -36,7 +35,6 @@ def _normalize_scalar(val: object) -> str:
     if isinstance(val, dt.date):
         return val.strftime("%Y-%m-%d")
     return str(val)
-
 
 def _normalize_polars_expr(col_name: str, dtype: pl.DataType) -> pl.Expr:
     """Normalize a Polars column expression to Utf8 matching openpyxl string formatting."""
@@ -67,14 +65,12 @@ def _normalize_polars_expr(col_name: str, dtype: pl.DataType) -> pl.Expr:
         return pl.lit("", dtype=pl.Utf8).alias(col_name)
     return col.cast(pl.Utf8).fill_null("").alias(col_name)
 
-
 def _normalize_polars_df_to_utf8(df: pl.DataFrame) -> pl.DataFrame:
     """Convert all columns in a Polars DataFrame to normalized Utf8 strings."""
     if not df.columns:
         return df
     exprs = [_normalize_polars_expr(c, df.schema[c]) for c in df.columns]
     return df.select(exprs)
-
 
 def scan_data_folder(folder: Path) -> tuple[list[Path], list[str]]:
     """Scan folder for .xlsx files and read full column headers from row 1 of the first valid file."""
@@ -94,12 +90,11 @@ def scan_data_folder(folder: Path) -> tuple[list[Path], list[str]]:
 
     return files, headers
 
-
 def _read_xlsx_headers_openpyxl(file_path: Path) -> list[str]:
-    """Read row 1 headers from the active worksheet using openpyxl."""
+    """Read row 1 headers from the target worksheet using openpyxl."""
     wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
     try:
-        ws = wb.active
+        ws = wb[TARGET_SHEET_NAME] if TARGET_SHEET_NAME in wb.sheetnames else wb.active
         if ws is None:
             return []
         first_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), None)
@@ -109,15 +104,14 @@ def _read_xlsx_headers_openpyxl(file_path: Path) -> list[str]:
     finally:
         wb.close()
 
-
 def _read_xlsx_headers(file_path: Path) -> list[str]:
     """Read row 1 headers using fastexcel with openpyxl fallback."""
     if fastexcel is not None:
         try:
             reader = fastexcel.read_excel(file_path)
-            if not reader.sheet_names:
-                return []
-            df = reader.load_sheet(0, header_row=None, n_rows=1).to_polars()
+            if TARGET_SHEET_NAME not in reader.sheet_names:
+                return _read_xlsx_headers_openpyxl(file_path)
+            df = reader.load_sheet(TARGET_SHEET_NAME, header_row=None, n_rows=1).to_polars()
             if df.height == 0:
                 return []
             row_vals = df.row(0)
@@ -126,13 +120,12 @@ def _read_xlsx_headers(file_path: Path) -> list[str]:
             pass
     return _read_xlsx_headers_openpyxl(file_path)
 
-
 def _read_first_data_row_all_cols_openpyxl(file_path: Path) -> dict[str, str]:
-    """Fallback: read all column values from row 2 of an .xlsx file using openpyxl."""
+    """Fallback: read all column values from row 2 of the target sheet using openpyxl."""
     result: dict[str, str] = {}
     wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
     try:
-        ws = wb.active
+        ws = wb[TARGET_SHEET_NAME] if TARGET_SHEET_NAME in wb.sheetnames else wb.active
         if ws is None:
             return result
         rows_iter = ws.iter_rows(min_row=1, max_row=2, values_only=True)
@@ -154,15 +147,14 @@ def _read_first_data_row_all_cols_openpyxl(file_path: Path) -> dict[str, str]:
         wb.close()
     return result
 
-
 def _read_first_data_row_all_cols(file_path: Path) -> dict[str, str]:
     """Read all column values from the first data row (row 2) using fastexcel with openpyxl fallback."""
     if fastexcel is not None:
         try:
             reader = fastexcel.read_excel(file_path)
-            if not reader.sheet_names:
-                return {}
-            df = reader.load_sheet(0, header_row=0, n_rows=1).to_polars()
+            if TARGET_SHEET_NAME not in reader.sheet_names:
+                return _read_first_data_row_all_cols_openpyxl(file_path)
+            df = reader.load_sheet(TARGET_SHEET_NAME, header_row=0, n_rows=1).to_polars()
             if df.height == 0:
                 return {}
             df_str = _normalize_polars_df_to_utf8(df)
@@ -171,7 +163,6 @@ def _read_first_data_row_all_cols(file_path: Path) -> dict[str, str]:
         except Exception:
             pass
     return _read_first_data_row_all_cols_openpyxl(file_path)
-
 
 def extract_all_first_data_rows(
     data_files: list[Path],
@@ -211,7 +202,6 @@ def extract_all_first_data_rows(
     elapsed = time.perf_counter() - start_t
     return cache, elapsed
 
-
 def build_preview_rows_from_cache(
     data_files: list[Path],
     preview_columns: list[str],
@@ -231,7 +221,6 @@ def build_preview_rows_from_cache(
         rows.append(row)
     return rows
 
-
 def extract_file_preview_rows(
     data_files: list[Path],
     preview_columns: list[str],
@@ -244,7 +233,6 @@ def extract_file_preview_rows(
     )
     rows = build_preview_rows_from_cache(data_files, preview_columns, cache)
     return rows, elapsed
-
 
 def _align_df_to_headers(
     df: pl.DataFrame, base_headers: list[str], file_name: str
@@ -289,14 +277,13 @@ def _align_df_to_headers(
     aligned = df.select(select_exprs) if select_exprs else pl.DataFrame()
     return aligned, warnings
 
-
 def _read_xlsx_aligned_df_openpyxl(
     file_path: Path, base_headers: list[str]
 ) -> tuple[pl.DataFrame, list[str]]:
-    """Fallback: read all data rows with openpyxl and align by header name."""
+    """Fallback: read all data rows from the target sheet with openpyxl and align by header name."""
     wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
     try:
-        ws = wb.active
+        ws = wb[TARGET_SHEET_NAME] if TARGET_SHEET_NAME in wb.sheetnames else wb.active
         if ws is None:
             empty_schema = {h: pl.Utf8 for h in base_headers}
             return pl.DataFrame(schema=empty_schema), []
@@ -327,7 +314,6 @@ def _read_xlsx_aligned_df_openpyxl(
             empty_schema = {h: pl.Utf8 for h in base_headers}
             return pl.DataFrame(schema=empty_schema), []
 
-        # Deduplicate header names for Polars DataFrame construction
         dedup_headers: list[str] = []
         seen: dict[str, int] = {}
         for h in file_headers:
@@ -343,23 +329,21 @@ def _read_xlsx_aligned_df_openpyxl(
     finally:
         wb.close()
 
-
 def _read_xlsx_aligned_df(
     file_path: Path, base_headers: list[str]
 ) -> tuple[pl.DataFrame, list[str]]:
-    """Read an .xlsx file into a normalized Utf8 Polars DataFrame aligned to base_headers."""
+    """Read the target sheet of an .xlsx file into a normalized Utf8 Polars DataFrame aligned to base_headers."""
     if fastexcel is not None:
         try:
             reader = fastexcel.read_excel(file_path)
-            if not reader.sheet_names:
-                return pl.DataFrame(schema={h: pl.Utf8 for h in base_headers}), []
-            df = reader.load_sheet(0, header_row=0).to_polars()
+            if TARGET_SHEET_NAME not in reader.sheet_names:
+                return _read_xlsx_aligned_df_openpyxl(file_path, base_headers)
+            df = reader.load_sheet(TARGET_SHEET_NAME, header_row=0).to_polars()
             df_utf8 = _normalize_polars_df_to_utf8(df)
             return _align_df_to_headers(df_utf8, base_headers, file_path.name)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[DEBUG] fastexcel failed for {file_path.name}: {type(e).__name__}: {e}")
     return _read_xlsx_aligned_df_openpyxl(file_path, base_headers)
-
 
 def merge_and_export_csv(
     data_files: list[Path],
@@ -437,7 +421,6 @@ def merge_and_export_csv(
                 file_df, file_warnings = fut.result()
                 all_warnings.extend(file_warnings)
 
-                # Keep sliding window fed while writing current file
                 while next_submit < total_files and len(futures) < prefetch_limit:
                     futures[next_submit] = executor.submit(
                         _read_xlsx_aligned_df, data_files[next_submit], base_headers
